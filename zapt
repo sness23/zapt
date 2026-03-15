@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""zapt — A safer apt wrapper that blocks dangerous package removals."""
+
+import os
+import subprocess
+import sys
+
+APT = "/usr/bin/apt"
+
+# Built-in protected packages — these should never be silently removed.
+DEFAULT_PROTECTED = {
+    # Display managers
+    "gdm3", "sddm", "lightdm", "lxdm", "xdm",
+    # Desktop environments / shells
+    "gnome-shell", "gnome-session", "gnome-control-center",
+    "gnome-settings-daemon", "gnome-disk-utility",
+    "plasma-desktop", "plasma-workspace",
+    "cinnamon", "mate-desktop", "xfce4-session",
+    # Window managers
+    "i3", "i3-wm", "sway", "openbox", "awesome",
+    # X11 / Wayland core
+    "xorg", "xserver-xorg", "xserver-xorg-core",
+    "xwayland", "libwayland-client0",
+    # Audio stack
+    "pipewire", "pipewire-bin", "pipewire-pulse",
+    "libpipewire-0.3-0t64", "libpipewire-0.3-modules",
+    "pulseaudio", "alsa-utils", "alsa-ucm-conf",
+    "libasound2t64", "libspa-0.2-modules",
+    "wireplumber", "libwireplumber-0.4-0",
+    # Core GNOME / GTK
+    "libmutter-14-0", "gir1.2-mutter-14",
+    "libcanberra-gtk3-module", "libcanberra-pulse",
+    "gnome-bluetooth-sendto", "libgnome-bluetooth-ui-3.0-13",
+    # Networking
+    "network-manager", "network-manager-gnome",
+    # Portal / integration
+    "xdg-desktop-portal", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome",
+    # Init / login
+    "systemd", "systemd-sysv", "dbus", "login",
+    # Kernel
+    "linux-image-generic", "linux-headers-generic",
+}
+
+USER_CONFIG = os.path.expanduser("~/.config/zapt/protected.list")
+
+
+def load_protected():
+    """Load built-in + user-configured protected packages."""
+    protected = set(DEFAULT_PROTECTED)
+    if os.path.isfile(USER_CONFIG):
+        with open(USER_CONFIG) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    protected.add(line)
+    return protected
+
+
+def list_protected():
+    """Print all protected packages."""
+    protected = load_protected()
+    print("Protected packages (built-in + user config):\n")
+    for pkg in sorted(protected):
+        print(f"  {pkg}")
+    print(f"\nTotal: {len(protected)}")
+    print(f"\nUser config: {USER_CONFIG}")
+    if not os.path.isfile(USER_CONFIG):
+        print("  (not created yet — add one package name per line)")
+
+
+def parse_removals(dry_run_output):
+    """Extract package names from 'Remv' lines in apt dry-run output."""
+    removals = set()
+    for line in dry_run_output.splitlines():
+        if line.startswith("Remv "):
+            parts = line.split()
+            if len(parts) >= 2:
+                removals.add(parts[1])
+    return removals
+
+
+def run_install(args, force=False):
+    """Run apt install with safety checks."""
+    # Run dry-run first
+    dry_run_cmd = ["sudo", APT, "install", "--dry-run"] + args
+    try:
+        result = subprocess.run(
+            dry_run_cmd, capture_output=True, text=True, timeout=120
+        )
+    except subprocess.TimeoutExpired:
+        print("ERROR: apt dry-run timed out.", file=sys.stderr)
+        sys.exit(1)
+
+    if result.returncode != 0:
+        # dry-run failed — show the error and exit
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+        sys.exit(result.returncode)
+
+    removals = parse_removals(result.stdout)
+
+    if removals:
+        protected = load_protected()
+        dangerous = removals & protected
+
+        if dangerous and not force:
+            print("BLOCKED: apt wants to remove these protected packages:\n")
+            for pkg in sorted(dangerous):
+                print(f"  \033[1;31m{pkg}\033[0m")
+            print(f"\n{len(dangerous)} protected package(s) would be removed.")
+            print(f"{len(removals)} total package(s) would be removed.")
+            print("\nRerun with --force if you really want to proceed:")
+            # Reconstruct the command for the user
+            cmd_str = "zapt install " + " ".join(args) + " --force"
+            print(f"  {cmd_str}")
+            sys.exit(1)
+
+        if removals:
+            print(f"Note: {len(removals)} package(s) will be removed.")
+            if dangerous:
+                print("WARNING: --force used, proceeding despite protected removals.")
+
+    # Safe to proceed — run the real install
+    real_cmd = ["sudo", APT, "install"] + args
+    os.execvp("sudo", real_cmd)
+
+
+def main():
+    if len(sys.argv) < 2:
+        os.execvp("sudo", ["sudo", APT])
+
+    # Handle --list-protected anywhere
+    if "--list-protected" in sys.argv:
+        list_protected()
+        sys.exit(0)
+
+    subcommand = sys.argv[1]
+
+    # Only intercept "install" — everything else passes through
+    if subcommand != "install":
+        os.execvp("sudo", ["sudo", APT] + sys.argv[1:])
+
+    # Parse out --force from the remaining args
+    remaining = sys.argv[2:]
+    force = "--force" in remaining
+    install_args = [a for a in remaining if a != "--force"]
+
+    if not install_args:
+        # No packages specified, just pass through
+        os.execvp("sudo", ["sudo", APT, "install"])
+
+    run_install(install_args, force=force)
+
+
+if __name__ == "__main__":
+    main()
